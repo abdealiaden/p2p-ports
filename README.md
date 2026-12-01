@@ -22,6 +22,8 @@ Config file (saved readable only by you):
      "share": ["tcp 47984", "udp 47998-48000"],
      "bring": ["tcp 22:2222"]}
 
+A `share` line may end with the IP address of another device on the same network, to share that device's port instead of this computer's: `udp 9296 192.168.1.50`. The other side still reaches only the listed ports.
+
 `bring` lines: `tcp 47989` puts their 47989 on local 47989; `tcp 22:2222` puts their 22 on local 2222. Local ports listen on 127.0.0.1 only.
 
 ## Build
@@ -29,6 +31,15 @@ Config file (saved readable only by you):
     cargo build --release                                                  # this machine
     cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.31        # Linux
     cargo zigbuild --release --target x86_64-pc-windows-gnu                # Windows
+
+## PS5 Remote Play (chiaki-ng)
+
+For when the PS5's network can't be reached from outside, but a computer on that network can run p2p-ports.
+
+1. **Computer next to the PS5:** in the settings page, click the **PS5** preset under "Share my ports" and enter the PS5's IP (PS5: Settings → Network → Connection Status → View Connection Status). It shares `tcp 9295`, `udp 9295-9297` and `udp 9302` of the PS5.
+2. **Your device:** click the **chiaki-ng** preset under "Bring their ports here".
+3. Use the same secret on both, one as side A and one as side B, and wait for "connected: direct".
+4. In chiaki-ng, add a remote host (the + icon) with address `127.0.0.1` and pick your registered PS5. The PS5 must have been registered with chiaki-ng on its local network first.
 
 ## Security
 

@@ -44,13 +44,13 @@
       <label><input type="radio" name="side" value="B"> side B</label>
     </div>
 
-    <label for="share">Share my ports <span class="hint">the other computer may open these, one per line: <code>tcp 22</code>, <code>udp 47998-48000</code></span></label>
+    <label for="share">Share my ports <span class="hint">the other computer may open these, one per line: <code>tcp 22</code>, <code>udp 47998-48000</code>; add an IP to share a port of another device on this network: <code>udp 9296 192.168.1.50</code></span></label>
     <textarea id="share" spellcheck="false"></textarea>
-    <div class="presets">Preset: <a data-preset="share">Sunshine host</a></div>
+    <div class="presets">Preset: <a data-preset="share">Sunshine host</a> · <a id="ps5-share">PS5 (this computer is on its network)</a></div>
 
     <label for="bring">Bring their ports here <span class="hint"><code>tcp 47989</code> uses the same port here, <code>tcp 22:2222</code> puts their 22 on my 2222</span></label>
     <textarea id="bring" spellcheck="false"></textarea>
-    <div class="presets">Preset: <a data-preset="bring">Moonlight client</a> (then add <code>127.0.0.1</code> as the host in Moonlight)</div>
+    <div class="presets">Preset: <a data-preset="bring">Moonlight client</a> (then add <code>127.0.0.1</code> as the host in Moonlight) · <a id="ps5-bring">chiaki-ng</a> (then add a remote host <code>127.0.0.1</code> in chiaki-ng)</div>
 
     <button id="save">Save and connect</button><span id="msg"></span>
     <div id="status"><span class="dot"></span><span id="text">…</span></div>
@@ -59,6 +59,8 @@
 <script>
 // Sunshine's stream ports. Its admin web UI (tcp 47990) is left out on purpose: pair on the host itself.
 const SUNSHINE = "tcp 47984\ntcp 47989\ntcp 48010\nudp 47998-48000\nudp 48002\nudp 48010";
+// PS5 Remote Play ports, per chiaki-ng's port forwarding guide.
+const PS5 = ["tcp 9295", "udp 9295-9297", "udp 9302"];
 const TOKEN = new URLSearchParams(location.hash.slice(1)).get("t") || "";
 const api = (path, opts = {}) => fetch(path, { ...opts, headers: { ...(opts.headers || {}), "x-p2p-token": TOKEN } });
 const $ = (id) => document.getElementById(id);
@@ -85,6 +87,12 @@ $("gen").onclick = () => {
   const v = crypto.getRandomValues(new Uint8Array(26));
   $("secret").value = Array.from(v, b => abc[b % 32]).join("").match(/.{1,5}/g).join("-");
 };
+
+$("ps5-share").onclick = () => {
+  const ip = (prompt("The PS5's IP address on this network (PS5: Settings → Network → Connection Status → View Connection Status):") || "").trim();
+  if (ip) $("share").value = PS5.map(l => `${l} ${ip}`).join("\n");
+};
+$("ps5-bring").onclick = () => { $("bring").value = PS5.join("\n"); };
 
 $("save").onclick = async () => {
   const side = document.querySelector("input[name=side]:checked");

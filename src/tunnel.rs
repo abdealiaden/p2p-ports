@@ -1,7 +1,7 @@
 //! The tunnel: one iroh connection between side A and side B, carrying
 //! TCP as QUIC streams and UDP as unreliable QUIC datagrams.
 
-use crate::config::{Config, Proto, Rule};
+use crate::config::{Config, LOCALHOST, Proto, Rule};
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use iroh::{
@@ -9,9 +9,9 @@ use iroh::{
     endpoint::{Connection, RecvStream, SendStream, presets},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
@@ -79,7 +79,8 @@ struct Upstream {
 
 struct Shared {
     conn: Mutex<Option<Connection>>,
-    allowed: HashSet<(Proto, u16)>,
+    /// Shared ports and where each is served (this computer or a device on its network).
+    allowed: HashMap<(Proto, u16), IpAddr>,
     /// Flows we started (brought ports): (their port, flow) -> where to send replies.
     replies: Mutex<HashMap<(u16, u32), (Arc<UdpSocket>, SocketAddr)>>,
     /// Flows they started (shared ports): (our port, flow) -> socket talking to the local service.
@@ -107,7 +108,7 @@ pub async fn run(cfg: Config, status: Status, stop: impl Future<Output = ()>) ->
     cfg.validate()?;
     let shared = Arc::new(Shared {
         conn: Mutex::new(None),
-        allowed: cfg.shared()?.iter().map(|r| (r.proto, r.local)).collect(),
+        allowed: cfg.shared()?.iter().map(|r| ((r.proto, r.local), r.host)).collect(),
         replies: Mutex::default(),
         upstream: Mutex::default(),
         readers: Mutex::new(JoinSet::new()),
@@ -232,7 +233,7 @@ async fn serve(sh: Arc<Shared>, conn: Connection) {
             let wanted = if h.dir == REPLY {
                 sh.replies.lock().unwrap().contains_key(&(h.port, h.flow))
             } else {
-                sh.allowed.contains(&(Proto::Udp, h.port))
+                sh.allowed.contains_key(&(Proto::Udp, h.port))
             };
             if !wanted {
                 continue;
@@ -258,11 +259,11 @@ async fn serve_stream(sh: Arc<Shared>, mut send: SendStream, mut recv: RecvStrea
         .await
         .context("peer sent no port")??;
     let port = u16::from_be_bytes(port);
-    if !sh.allowed.contains(&(Proto::Tcp, port)) {
+    let Some(&host) = sh.allowed.get(&(Proto::Tcp, port)) else {
         let _ = send.reset(3u32.into());
         anyhow::bail!("refused tcp {port}: not shared");
-    }
-    let mut tcp = match TcpStream::connect(("127.0.0.1", port)).await {
+    };
+    let mut tcp = match TcpStream::connect((host, port)).await {
         Ok(t) => t,
         Err(e) => {
             let _ = send.reset(4u32.into());
@@ -359,8 +360,15 @@ async fn open_upstream(sh: &Arc<Shared>, port: u16, flow: u32) -> Result<Option<
         eprintln!("udp {port}: too many flows from the peer, dropping a new one");
         return Ok(None);
     }
-    let sock = UdpSocket::bind(("127.0.0.1", 0)).await?;
-    sock.connect(("127.0.0.1", port)).await?;
+    let host = sh.allowed.get(&(Proto::Udp, port)).copied().unwrap_or(LOCALHOST);
+    // Loopback for this computer; any local address to reach another device on the network.
+    let bind: IpAddr = match host {
+        h if h.is_loopback() => h,
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let sock = UdpSocket::bind((bind, 0)).await?;
+    sock.connect((host, port)).await?;
     let up = Arc::new(Upstream { sock: Arc::new(sock), last: AtomicU64::new(sh.now_ms()) });
     sh.upstream.lock().unwrap().insert((port, flow), up.clone());
     let (sh2, reader) = (sh.clone(), up.clone());
