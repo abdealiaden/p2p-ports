@@ -14,9 +14,11 @@ Both computers use the same secret. One is side A, the other side B. The secret 
     p2p-ports --no-ui              # headless, reads ~/.config/p2p-ports.json
     p2p-ports --config FILE --no-ui
 
-Config file:
+The page opens with a one-time token in its address; open it from the link p2p-ports prints. It only answers requests addressed to 127.0.0.1/localhost from that page, and never shows the saved secret again.
 
-    {"secret": "maple-otter-sunset-42", "side": "B",
+Config file (saved readable only by you):
+
+    {"secret": "k7q2m-x9fpa-3hd8w-ne4tz-gv6rb-c", "side": "B",
      "share": ["tcp 47984", "udp 47998-48000"],
      "bring": ["tcp 22:2222"]}
 
@@ -27,6 +29,14 @@ Config file:
     cargo build --release                                                  # this machine
     cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.31        # Linux
     cargo zigbuild --release --target x86_64-pc-windows-gnu                # Windows
+
+## Security
+
+- **Use a long random secret.** Both keys come from it, and the public keys are visible (published for discovery), so a guessable secret can be cracked offline. The page's **Generate** button makes a 130-bit one; at least 16 characters are required. Keys are derived with argon2id to slow guessing further.
+- Only ports under "share" can be opened by the other side, always on 127.0.0.1.
+- The other side's limits: at most 128 TCP connections and 256 UDP flows to you at once; idle UDP flows close after 2 minutes.
+- Brought ports listen on 127.0.0.1 with no further check, like `ssh -L`: any program or user on this computer can use them. Don't run it on a computer shared with people you don't trust.
+- Don't share Sunshine's admin page (tcp 47990); pair on the host itself. The presets leave it out.
 
 ## Limits
 

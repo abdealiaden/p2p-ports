@@ -15,10 +15,23 @@ pub struct Config {
     pub bring: Vec<String>,
 }
 
+/// Shortest secret accepted. Keys are derived from it and the public keys are visible, so it must
+/// resist offline guessing; the settings page generates 26 random base32 characters (130 bits).
+pub const MIN_SECRET: usize = 16;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Proto {
     Tcp,
     Udp,
+}
+
+impl Proto {
+    pub fn name(self) -> &'static str {
+        match self {
+            Proto::Tcp => "tcp",
+            Proto::Udp => "udp",
+        }
+    }
 }
 
 /// One forwarded port: the peer's `remote` port appears here on `local`.
@@ -42,28 +55,52 @@ impl Config {
         Ok(serde_json::from_str(&text)?)
     }
 
+    /// Writes the config readable only by this user: it holds the secret.
     pub fn save(&self, path: &PathBuf) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        if let Some(dir) = path.parent().filter(|d| !d.exists()) {
+            let mut b = std::fs::DirBuilder::new();
+            b.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+            b.create(dir)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?; // an older file may be 0644
+        }
+        std::io::Write::write_all(&mut f, serde_json::to_string_pretty(self)?.as_bytes())?;
         Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.secret.trim().len() < 8 {
-            bail!("secret must be at least 8 characters");
+        if self.secret.trim().chars().count() < MIN_SECRET {
+            bail!("secret must be at least {MIN_SECRET} characters; use Generate for a strong one");
         }
         if self.side != "A" && self.side != "B" {
             bail!("side must be A or B");
         }
         self.shared()?;
-        self.brought()?;
+        let mut seen = std::collections::HashSet::new();
+        for r in self.brought()? {
+            if !seen.insert((r.proto, r.local)) {
+                bail!("local {} port {} is listed twice under bring", r.proto.name(), r.local);
+            }
+        }
         Ok(())
     }
 
-    /// Ports the peer may open on this machine.
+    /// Ports the peer may open on this machine. A share line names ports as they are here, so it
+    /// takes no `:` mapping.
     pub fn shared(&self) -> Result<Vec<Rule>> {
+        if let Some(l) = self.share.iter().find(|l| l.contains(':')) {
+            bail!("share lines take no ':' mapping: {l:?}");
+        }
         parse_all(&self.share)
     }
 
@@ -132,5 +169,39 @@ mod tests {
         assert!(parse_line("tcp 10-5").is_err());
         assert!(parse_line("tcp 65535:65535").is_ok());
         assert!(parse_line("tcp 65534-65535:65535").is_err());
+    }
+
+    fn cfg(share: &[&str], bring: &[&str]) -> Config {
+        Config {
+            secret: "abcdefghijklmnopqrstuvwxyz".into(),
+            side: "A".into(),
+            share: share.iter().map(|s| s.to_string()).collect(),
+            bring: bring.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn validates() {
+        assert!(cfg(&["tcp 22"], &["tcp 22:2222", "udp 2222"]).validate().is_ok());
+        assert!(cfg(&["tcp 22:2222"], &[]).validate().is_err()); // share takes no mapping
+        assert!(cfg(&[], &["tcp 22:2222", "tcp 23:2222"]).validate().is_err()); // same local port twice
+        let mut short = cfg(&[], &[]);
+        short.secret = "too-short".into();
+        assert!(short.validate().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("p2p-ports-test-{}", std::process::id()));
+        let path = dir.join("sub").join("c.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        cfg(&[], &[]).save(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(Config::load(&path).unwrap().secret, "abcdefghijklmnopqrstuvwxyz");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

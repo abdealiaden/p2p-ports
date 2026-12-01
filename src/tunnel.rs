@@ -2,7 +2,7 @@
 //! TCP as QUIC streams and UDP as unreliable QUIC datagrams.
 
 use crate::config::{Config, Proto, Rule};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use iroh::{
     Endpoint, EndpointId, SecretKey,
@@ -14,21 +14,33 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU16, AtomicU32, Ordering},
+        atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional, join},
     net::{TcpListener, TcpStream, UdpSocket},
+    sync::Semaphore,
     task::JoinSet,
 };
 
-const ALPN: &[u8] = b"p2p-ports/1";
+const ALPN: &[u8] = b"p2p-ports/2";
 /// Datagram header: port u16, flow u32, dir u8, packet id u16, fragment index u8, fragment count u8.
 const HDR: usize = 11;
 const TO_SHARED: u8 = 0;
 const REPLY: u8 = 1;
+
+/// Limits that keep a misbehaving peer or local app from exhausting this machine.
+const MAX_UPSTREAM: usize = 256; // UDP flows the peer may open to our shared ports at once
+const UPSTREAM_IDLE: Duration = Duration::from_secs(120); // a flow with no traffic either way is closed
+const MAX_LOCAL_FLOWS: usize = 1024; // local UDP senders per brought port
+const MAX_STREAMS: usize = 128; // TCP connections the peer may have open to us at once
+const PORT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_FRAGMENTS: usize = 64; // 64 x ~1.2 KB covers any UDP packet a game stream sends
+const MAX_PARTIAL: usize = 256; // packets waiting for their remaining fragments
+const PARTIAL_TTL: Duration = Duration::from_secs(2);
+const UDP_BUF: usize = 65536;
 
 pub type Status = Arc<Mutex<String>>;
 
@@ -41,14 +53,28 @@ pub fn set(status: &Status, msg: impl Into<String>) {
     }
 }
 
-/// Both keys come from the secret, so each side already knows the other's id.
-pub fn keys(secret: &str, side: &str) -> (SecretKey, EndpointId) {
-    let key = |s: &str| {
-        let ctx = format!("p2p-ports v1 side {s}");
-        SecretKey::from_bytes(&blake3::derive_key(&ctx, secret.trim().as_bytes()))
-    };
+/// Both keys come from the secret, so each side already knows the other's id. The public keys are
+/// visible (published for discovery), so the derivation is a slow memory-hard hash: guessing the
+/// secret offline from a key costs an argon2id run per guess. The real protection is a long random
+/// secret, which the settings page generates.
+pub fn keys(secret: &str, side: &str) -> Result<(SecretKey, EndpointId)> {
     let other = if side == "A" { "B" } else { "A" };
-    (key(side), key(other).public())
+    Ok((derive(secret, side)?, derive(secret, other)?.public()))
+}
+
+fn derive(secret: &str, side: &str) -> Result<SecretKey> {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    let params = Params::new(19 * 1024, 2, 1, Some(32)).map_err(|e| anyhow!("argon2 params: {e}"))?;
+    let mut out = [0u8; 32];
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(secret.trim().as_bytes(), format!("p2p-ports v2 side {side}").as_bytes(), &mut out)
+        .map_err(|e| anyhow!("argon2: {e}"))?;
+    Ok(SecretKey::from_bytes(&out))
+}
+
+struct Upstream {
+    sock: Arc<UdpSocket>,
+    last: AtomicU64, // ms since `epoch`, last packet sent through this flow
 }
 
 struct Shared {
@@ -57,10 +83,13 @@ struct Shared {
     /// Flows we started (brought ports): (their port, flow) -> where to send replies.
     replies: Mutex<HashMap<(u16, u32), (Arc<UdpSocket>, SocketAddr)>>,
     /// Flows they started (shared ports): (our port, flow) -> socket talking to the local service.
-    // ponytail: never pruned; a handful of sockets per stream session. Add idle expiry if it ever matters.
-    upstream: Mutex<HashMap<(u16, u32), Arc<UdpSocket>>>,
+    upstream: Mutex<HashMap<(u16, u32), Arc<Upstream>>>,
+    /// Reader tasks of `upstream` sockets, aborted when the tunnel stops.
+    readers: Mutex<JoinSet<()>>,
+    streams: Arc<Semaphore>,
     next_flow: AtomicU32,
     next_pkt: AtomicU16,
+    epoch: Instant,
     status: Status,
 }
 
@@ -68,46 +97,42 @@ impl Shared {
     fn conn(&self) -> Option<Connection> {
         self.conn.lock().unwrap().clone()
     }
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
 }
 
 /// Runs until `stop` resolves.
 pub async fn run(cfg: Config, status: Status, stop: impl Future<Output = ()>) -> Result<()> {
     cfg.validate()?;
-    let (me, peer) = keys(&cfg.secret, &cfg.side);
     let shared = Arc::new(Shared {
         conn: Mutex::new(None),
         allowed: cfg.shared()?.iter().map(|r| (r.proto, r.local)).collect(),
         replies: Mutex::default(),
         upstream: Mutex::default(),
-        next_flow: AtomicU32::new(0),
+        readers: Mutex::new(JoinSet::new()),
+        streams: Arc::new(Semaphore::new(MAX_STREAMS)),
+        // Random start, so flow ids from a restarted side don't land on the peer's old flows.
+        next_flow: AtomicU32::new(rand::random()),
         next_pkt: AtomicU16::new(0),
+        epoch: Instant::now(),
         status: status.clone(),
     });
 
     // Bind every local port first so a clash is reported right away.
     let mut tasks = JoinSet::new();
-    for rule in cfg.brought()? {
-        let addr = SocketAddr::from(([127, 0, 0, 1], rule.local));
-        match rule.proto {
-            Proto::Tcp => {
-                let l = TcpListener::bind(addr).await.with_context(|| format!("tcp port {} is busy here", rule.local))?;
-                tasks.spawn(bring_tcp(shared.clone(), l, rule));
-            }
-            Proto::Udp => {
-                let s = UdpSocket::bind(addr).await.with_context(|| format!("udp port {} is busy here", rule.local))?;
-                tasks.spawn(bring_udp(shared.clone(), Arc::new(s), rule));
-            }
-        }
+    if let Err(e) = bind_all(&shared, &cfg.brought()?, &mut tasks).await {
+        tasks.shutdown().await;
+        return Err(e);
     }
     tasks.spawn(watch_path(shared.clone()));
 
     set(&status, "starting");
-    let ep = Endpoint::builder(presets::N0)
-        .secret_key(me)
-        .alpns(vec![ALPN.to_vec()])
-        .bind()
-        .await?;
-    set(&status, format!("side {} ready, looking for side {}", cfg.side, if cfg.side == "A" { "B" } else { "A" }));
+    let (secret, side) = (cfg.secret.clone(), cfg.side.clone());
+    let (me, peer) = tokio::task::spawn_blocking(move || keys(&secret, &side)).await??;
+    let ep = Endpoint::builder(presets::N0).secret_key(me).alpns(vec![ALPN.to_vec()]).bind().await?;
+    let other = if cfg.side == "A" { "B" } else { "A" };
+    set(&status, format!("side {} ready, looking for side {other}", cfg.side));
 
     let main = async {
         if cfg.side == "A" {
@@ -120,7 +145,31 @@ pub async fn run(cfg: Config, status: Status, stop: impl Future<Output = ()>) ->
         _ = main => {}
         _ = stop => {}
     }
+    // Close everything this run opened so a restart can bind the same ports again.
     ep.close().await;
+    shared.conn.lock().unwrap().take();
+    tasks.shutdown().await;
+    let mut readers = std::mem::take(&mut *shared.readers.lock().unwrap());
+    readers.shutdown().await;
+    shared.upstream.lock().unwrap().clear();
+    shared.replies.lock().unwrap().clear();
+    Ok(())
+}
+
+async fn bind_all(sh: &Arc<Shared>, rules: &[Rule], tasks: &mut JoinSet<()>) -> Result<()> {
+    for &rule in rules {
+        let addr = SocketAddr::from(([127, 0, 0, 1], rule.local));
+        match rule.proto {
+            Proto::Tcp => {
+                let l = TcpListener::bind(addr).await.with_context(|| format!("tcp port {} is busy here", rule.local))?;
+                tasks.spawn(bring_tcp(sh.clone(), l, rule));
+            }
+            Proto::Udp => {
+                let s = UdpSocket::bind(addr).await.with_context(|| format!("udp port {} is busy here", rule.local))?;
+                tasks.spawn(bring_udp(sh.clone(), Arc::new(s), rule));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -137,9 +186,11 @@ async fn dial(ep: &Endpoint, peer: EndpointId, sh: &Arc<Shared>) {
 
 /// Side B accepts side A, and only side A.
 async fn listen(ep: &Endpoint, peer: EndpointId, sh: &Arc<Shared>) {
+    let mut conns = JoinSet::new();
     while let Some(incoming) = ep.accept().await {
+        while conns.try_join_next().is_some() {}
         let sh = sh.clone();
-        tokio::spawn(async move {
+        conns.spawn(async move {
             let Ok(conn) = incoming.await else { return };
             if conn.remote_id() != peer {
                 conn.close(1u32.into(), b"wrong secret");
@@ -150,24 +201,43 @@ async fn listen(ep: &Endpoint, peer: EndpointId, sh: &Arc<Shared>) {
     }
 }
 
-/// Handles one live connection until it closes.
+/// Handles one live connection until it closes. A newer connection from the peer replaces it.
 async fn serve(sh: Arc<Shared>, conn: Connection) {
-    *sh.conn.lock().unwrap() = Some(conn.clone());
+    if let Some(old) = sh.conn.lock().unwrap().replace(conn.clone()) {
+        old.close(0u32.into(), b"replaced");
+    }
     set(&sh.status, "connected");
     let streams = async {
         while let Ok((send, recv)) = conn.accept_bi().await {
+            let Ok(permit) = sh.streams.clone().try_acquire_owned() else {
+                eprintln!("too many tcp connections from the peer, refusing one");
+                let mut send = send;
+                let _ = send.reset(2u32.into());
+                continue;
+            };
             let sh = sh.clone();
             tokio::spawn(async move {
                 if let Err(e) = serve_stream(sh, send, recv).await {
                     eprintln!("tcp forward: {e:#}");
                 }
+                drop(permit);
             });
         }
     };
     let datagrams = async {
         let mut asm = Reassembler::default();
         while let Ok(d) = conn.read_datagram().await {
-            if let Some((h, payload)) = asm.push(d) {
+            let Some(h) = Header::parse(&d) else { continue };
+            // Drop what we would refuse anyway before it can take reassembly memory.
+            let wanted = if h.dir == REPLY {
+                sh.replies.lock().unwrap().contains_key(&(h.port, h.flow))
+            } else {
+                sh.allowed.contains(&(Proto::Udp, h.port))
+            };
+            if !wanted {
+                continue;
+            }
+            if let Some(payload) = asm.push(&h, d) {
                 handle_datagram(&sh, h, payload).await;
             }
         }
@@ -182,30 +252,56 @@ async fn serve(sh: Arc<Shared>, conn: Connection) {
 }
 
 /// A TCP connection the peer opened to one of our shared ports.
-async fn serve_stream(sh: Arc<Shared>, send: SendStream, mut recv: RecvStream) -> Result<()> {
+async fn serve_stream(sh: Arc<Shared>, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
     let mut port = [0u8; 2];
-    AsyncReadExt::read_exact(&mut recv, &mut port).await?;
+    tokio::time::timeout(PORT_HEADER_TIMEOUT, AsyncReadExt::read_exact(&mut recv, &mut port))
+        .await
+        .context("peer sent no port")??;
     let port = u16::from_be_bytes(port);
     if !sh.allowed.contains(&(Proto::Tcp, port)) {
-        eprintln!("refused tcp {port}: not shared");
-        return Ok(());
+        let _ = send.reset(3u32.into());
+        anyhow::bail!("refused tcp {port}: not shared");
     }
-    let mut tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    let mut tcp = match TcpStream::connect(("127.0.0.1", port)).await {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = send.reset(4u32.into());
+            return Err(e.into());
+        }
+    };
     tcp.set_nodelay(true)?;
-    copy_bidirectional(&mut tcp, &mut join(recv, send)).await?;
+    pipe(&mut tcp, send, recv).await;
     Ok(())
+}
+
+/// Copies both ways. On an error the QUIC side is reset, so the other end sees a broken
+/// connection instead of a clean end of stream.
+async fn pipe(tcp: &mut TcpStream, send: SendStream, recv: RecvStream) {
+    let mut quic = join(recv, send);
+    if copy_bidirectional(tcp, &mut quic).await.is_err() {
+        let (_, mut send) = quic.into_inner();
+        let _ = send.reset(5u32.into());
+    }
 }
 
 /// Local TCP port that leads to the peer's port.
 async fn bring_tcp(sh: Arc<Shared>, listener: TcpListener, rule: Rule) {
     loop {
-        let Ok((mut tcp, _)) = listener.accept().await else { continue };
+        let mut tcp = match listener.accept().await {
+            Ok((tcp, _)) => tcp,
+            Err(e) => {
+                // e.g. out of file descriptors: back off instead of spinning
+                eprintln!("tcp {}: accept failed: {e}", rule.local);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let Some(conn) = sh.conn() else { continue }; // not connected: drop it
         tokio::spawn(async move {
             let _ = tcp.set_nodelay(true);
             let Ok((mut send, recv)) = conn.open_bi().await else { return };
             if AsyncWriteExt::write_all(&mut send, &rule.remote.to_be_bytes()).await.is_ok() {
-                let _ = copy_bidirectional(&mut tcp, &mut join(recv, send)).await;
+                pipe(&mut tcp, send, recv).await;
             }
         });
     }
@@ -213,26 +309,26 @@ async fn bring_tcp(sh: Arc<Shared>, listener: TcpListener, rule: Rule) {
 
 /// Local UDP port that leads to the peer's port. Each local sender is its own flow.
 async fn bring_udp(sh: Arc<Shared>, sock: Arc<UdpSocket>, rule: Rule) {
+    // ponytail: flows of a local sender are kept for the whole run (capped); sweep idle ones if needed.
     let mut flows: HashMap<SocketAddr, u32> = HashMap::new();
-    let mut buf = vec![0u8; 65536];
+    let mut buf = vec![0u8; UDP_BUF];
     loop {
         // Errors here are per packet (e.g. Windows reports ICMP unreachable); keep going.
         let Ok((n, from)) = sock.recv_from(&mut buf).await else { continue };
-        let flow = *flows.entry(from).or_insert_with(|| {
-            let f = sh.next_flow.fetch_add(1, Ordering::Relaxed);
-            sh.replies.lock().unwrap().insert((rule.remote, f), (sock.clone(), from));
-            f
-        });
+        let flow = match flows.get(&from) {
+            Some(f) => *f,
+            None if flows.len() >= MAX_LOCAL_FLOWS => continue,
+            None => {
+                let f = sh.next_flow.fetch_add(1, Ordering::Relaxed);
+                sh.replies.lock().unwrap().insert((rule.remote, f), (sock.clone(), from));
+                flows.insert(from, f);
+                f
+            }
+        };
         if let Some(conn) = sh.conn() {
             send_frags(&conn, rule.remote, flow, TO_SHARED, &sh.next_pkt, &buf[..n]);
         }
     }
-}
-
-struct Header {
-    port: u16,
-    flow: u32,
-    dir: u8,
 }
 
 async fn handle_datagram(sh: &Arc<Shared>, h: Header, payload: Bytes) {
@@ -243,44 +339,63 @@ async fn handle_datagram(sh: &Arc<Shared>, h: Header, payload: Bytes) {
         }
         return;
     }
-    if !sh.allowed.contains(&(Proto::Udp, h.port)) {
-        return;
-    }
     let existing = sh.upstream.lock().unwrap().get(&(h.port, h.flow)).cloned();
-    let sock = match existing {
-        Some(s) => s,
+    let up = match existing {
+        Some(u) => u,
         None => match open_upstream(sh, h.port, h.flow).await {
-            Ok(s) => s,
+            Ok(Some(u)) => u,
+            Ok(None) => return, // too many flows
             Err(e) => return eprintln!("udp {}: {e}", h.port),
         },
     };
-    let _ = sock.send(&payload).await;
+    up.last.store(sh.now_ms(), Ordering::Relaxed);
+    let _ = up.sock.send(&payload).await;
 }
 
-/// New socket to a local shared UDP service, with a task relaying its replies back.
-async fn open_upstream(sh: &Arc<Shared>, port: u16, flow: u32) -> Result<Arc<UdpSocket>> {
+/// New socket to a local shared UDP service, with a task relaying its replies back until the flow
+/// has been idle for UPSTREAM_IDLE.
+async fn open_upstream(sh: &Arc<Shared>, port: u16, flow: u32) -> Result<Option<Arc<Upstream>>> {
+    if sh.upstream.lock().unwrap().len() >= MAX_UPSTREAM {
+        eprintln!("udp {port}: too many flows from the peer, dropping a new one");
+        return Ok(None);
+    }
     let sock = UdpSocket::bind(("127.0.0.1", 0)).await?;
     sock.connect(("127.0.0.1", port)).await?;
-    let sock = Arc::new(sock);
-    sh.upstream.lock().unwrap().insert((port, flow), sock.clone());
-    let (sh, reader) = (sh.clone(), sock.clone());
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 65536];
+    let up = Arc::new(Upstream { sock: Arc::new(sock), last: AtomicU64::new(sh.now_ms()) });
+    sh.upstream.lock().unwrap().insert((port, flow), up.clone());
+    let (sh2, reader) = (sh.clone(), up.clone());
+    sh.readers.lock().unwrap().spawn(async move {
+        let mut buf = vec![0u8; UDP_BUF];
         loop {
-            let Ok(n) = reader.recv(&mut buf).await else { continue };
-            if let Some(conn) = sh.conn() {
-                send_frags(&conn, port, flow, REPLY, &sh.next_pkt, &buf[..n]);
+            match tokio::time::timeout(UPSTREAM_IDLE, reader.sock.recv(&mut buf)).await {
+                Ok(Ok(n)) => {
+                    reader.last.store(sh2.now_ms(), Ordering::Relaxed);
+                    if let Some(conn) = sh2.conn() {
+                        send_frags(&conn, port, flow, REPLY, &sh2.next_pkt, &buf[..n]);
+                    }
+                }
+                Ok(Err(_)) => {} // e.g. ICMP unreachable for the last packet sent
+                Err(_) => {
+                    let idle = sh2.now_ms().saturating_sub(reader.last.load(Ordering::Relaxed));
+                    if idle >= UPSTREAM_IDLE.as_millis() as u64 {
+                        break;
+                    }
+                }
             }
         }
+        sh2.upstream.lock().unwrap().remove(&(port, flow));
     });
-    Ok(sock)
+    Ok(Some(up))
 }
 
 /// Splits a UDP packet into datagrams that fit the current path.
 fn send_frags(conn: &Connection, port: u16, flow: u32, dir: u8, pkt: &AtomicU16, data: &[u8]) {
     let max = conn.max_datagram_size().unwrap_or(1200).saturating_sub(HDR).max(256);
     let chunks: Vec<&[u8]> = if data.is_empty() { vec![data] } else { data.chunks(max).collect() };
-    let Ok(count) = u8::try_from(chunks.len()) else { return };
+    if chunks.len() > MAX_FRAGMENTS {
+        return;
+    }
+    let count = chunks.len() as u8;
     let id = pkt.fetch_add(1, Ordering::Relaxed);
     for (i, chunk) in chunks.iter().enumerate() {
         let mut b = Vec::with_capacity(HDR + chunk.len());
@@ -295,42 +410,69 @@ fn send_frags(conn: &Connection, port: u16, flow: u32, dir: u8, pkt: &AtomicU16,
     }
 }
 
-#[derive(Default)]
-struct Reassembler {
-    // ponytail: partial packets are dropped wholesale past 4096 entries; a lost fragment just ages out that way.
-    parts: HashMap<(u16, u32, u8, u16), Vec<Option<Bytes>>>,
+struct Header {
+    port: u16,
+    flow: u32,
+    dir: u8,
+    pkt: u16,
+    idx: usize,
+    count: usize,
 }
 
-impl Reassembler {
-    fn push(&mut self, d: Bytes) -> Option<(Header, Bytes)> {
+impl Header {
+    fn parse(d: &[u8]) -> Option<Header> {
         if d.len() < HDR {
             return None;
         }
-        let port = u16::from_be_bytes([d[0], d[1]]);
-        let flow = u32::from_be_bytes([d[2], d[3], d[4], d[5]]);
-        let (dir, pkt) = (d[6], u16::from_be_bytes([d[7], d[8]]));
-        let (idx, count) = (d[9] as usize, d[10] as usize);
-        let h = Header { port, flow, dir };
-        if count == 1 {
-            return Some((h, d.slice(HDR..)));
+        let h = Header {
+            port: u16::from_be_bytes([d[0], d[1]]),
+            flow: u32::from_be_bytes([d[2], d[3], d[4], d[5]]),
+            dir: d[6],
+            pkt: u16::from_be_bytes([d[7], d[8]]),
+            idx: d[9] as usize,
+            count: d[10] as usize,
+        };
+        let ok = (h.dir == TO_SHARED || h.dir == REPLY) && h.count >= 1 && h.count <= MAX_FRAGMENTS && h.idx < h.count;
+        ok.then_some(h)
+    }
+}
+
+struct Partial {
+    started: Instant,
+    parts: Vec<Option<Bytes>>,
+}
+
+#[derive(Default)]
+struct Reassembler {
+    partial: HashMap<(u16, u32, u8, u16), Partial>,
+}
+
+impl Reassembler {
+    /// Takes a datagram with a parsed header; returns the whole packet once all fragments arrived.
+    fn push(&mut self, h: &Header, d: Bytes) -> Option<Bytes> {
+        if h.count == 1 {
+            return Some(d.slice(HDR..));
         }
-        if idx >= count {
+        let now = Instant::now();
+        let key = (h.port, h.flow, h.dir, h.pkt);
+        if !self.partial.contains_key(&key) && self.partial.len() >= MAX_PARTIAL {
+            self.partial.retain(|_, p| now.duration_since(p.started) < PARTIAL_TTL);
+            if self.partial.len() >= MAX_PARTIAL {
+                return None; // full of fresh partial packets: drop this one
+            }
+        }
+        let slot = self.partial.entry(key).or_insert_with(|| Partial { started: now, parts: vec![None; h.count] });
+        // A stale or mismatched slot is an old packet with a reused id: start over.
+        if slot.parts.len() != h.count || now.duration_since(slot.started) >= PARTIAL_TTL {
+            *slot = Partial { started: now, parts: vec![None; h.count] };
+        }
+        // Copy, so a kept fragment doesn't pin the whole receive buffer behind it.
+        slot.parts[h.idx] = Some(Bytes::copy_from_slice(&d[HDR..]));
+        if !slot.parts.iter().all(Option::is_some) {
             return None;
         }
-        if self.parts.len() > 4096 {
-            self.parts.clear();
-        }
-        let key = (port, flow, dir, pkt);
-        let slot = self.parts.entry(key).or_insert_with(|| vec![None; count]);
-        if slot.len() != count {
-            return None;
-        }
-        slot[idx] = Some(d.slice(HDR..));
-        if !slot.iter().all(Option::is_some) {
-            return None;
-        }
-        let whole: Vec<u8> = self.parts.remove(&key)?.into_iter().flatten().flatten().collect();
-        Some((h, whole.into()))
+        let whole: Vec<u8> = self.partial.remove(&key)?.parts.into_iter().flatten().flatten().collect();
+        Some(whole.into())
     }
 }
 
@@ -363,24 +505,57 @@ mod tests {
         b.into()
     }
 
+    fn push(r: &mut Reassembler, f: Bytes) -> Option<Bytes> {
+        let h = Header::parse(&f)?;
+        r.push(&h, f)
+    }
+
     #[test]
     fn reassembles_out_of_order() {
         let mut r = Reassembler::default();
-        let (h, p) = r.push(frame(47998, 7, 1, 0, 1, b"one")).unwrap();
-        assert_eq!((h.port, h.flow, &p[..]), (47998, 7, &b"one"[..]));
-        assert!(r.push(frame(47998, 7, 2, 1, 2, b"world")).is_none());
-        let (_, p) = r.push(frame(47998, 7, 2, 0, 2, b"hello ")).unwrap();
-        assert_eq!(&p[..], b"hello world");
-        assert!(r.push(frame(1, 1, 3, 5, 2, b"x")).is_none());
+        assert_eq!(&push(&mut r, frame(47998, 7, 1, 0, 1, b"one")).unwrap()[..], b"one");
+        assert!(push(&mut r, frame(47998, 7, 2, 1, 2, b"world")).is_none());
+        assert_eq!(&push(&mut r, frame(47998, 7, 2, 0, 2, b"hello ")).unwrap()[..], b"hello world");
+    }
+
+    #[test]
+    fn rejects_bad_headers() {
+        assert!(Header::parse(&frame(1, 1, 3, 5, 2, b"x")).is_none()); // index past count
+        assert!(Header::parse(&frame(1, 1, 3, 0, 0, b"x")).is_none()); // zero fragments
+        assert!(Header::parse(&frame(1, 1, 3, 0, (MAX_FRAGMENTS + 1) as u8, b"x")).is_none());
+        let mut bad_dir = frame(1, 1, 3, 0, 1, b"x").to_vec();
+        bad_dir[6] = 9;
+        assert!(Header::parse(&bad_dir).is_none());
+        assert!(Header::parse(&[0u8; HDR - 1]).is_none());
+    }
+
+    #[test]
+    fn partial_packets_are_bounded() {
+        let mut r = Reassembler::default();
+        for i in 0..(MAX_PARTIAL as u16 + 50) {
+            assert!(push(&mut r, frame(1, 1, i, 0, 2, b"a")).is_none());
+        }
+        assert_eq!(r.partial.len(), MAX_PARTIAL);
+        // a packet already in progress can still complete
+        assert_eq!(&push(&mut r, frame(1, 1, 0, 1, 2, b"b")).unwrap()[..], b"ab");
+    }
+
+    #[test]
+    fn stale_fragment_is_not_spliced() {
+        let mut r = Reassembler::default();
+        assert!(push(&mut r, frame(1, 1, 9, 0, 2, b"old-")).is_none());
+        r.partial.values_mut().for_each(|p| p.started -= PARTIAL_TTL);
+        assert!(push(&mut r, frame(1, 1, 9, 1, 2, b"new")).is_none()); // old half was discarded
+        assert_eq!(&push(&mut r, frame(1, 1, 9, 0, 2, b"fresh-")).unwrap()[..], b"fresh-new");
     }
 
     #[test]
     fn keys_pair_up() {
-        let (a, b_id) = keys("maple-otter-42", "A");
-        let (b, a_id) = keys("maple-otter-42", "B");
+        let (a, b_id) = keys("maple-otter-sunset-42", "A").unwrap();
+        let (b, a_id) = keys("maple-otter-sunset-42", "B").unwrap();
         assert_eq!(a.public(), a_id);
         assert_eq!(b.public(), b_id);
         assert_ne!(a.public(), b.public());
-        assert_ne!(keys("other-secret", "A").0.public(), a.public());
+        assert_ne!(keys("another-secret-entirely", "A").unwrap().0.public(), a.public());
     }
 }

@@ -18,6 +18,8 @@
   input[type=text], textarea { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:14px ui-monospace, monospace; }
   textarea { min-height:90px; resize:vertical; }
   .sides label { display:inline; font-weight:400; margin-right:16px; }
+  .row { display:flex; gap:8px; }
+  button.small { margin-top:0; padding:8px 12px; background:var(--line); color:var(--fg); }
   button { margin-top:18px; padding:9px 16px; border:0; border-radius:6px; background:var(--accent); color:#fff; font-weight:600; cursor:pointer; }
   .presets { font-size:13px; color:var(--muted); margin-top:6px; }
   .presets a { color:var(--accent); cursor:pointer; }
@@ -34,7 +36,7 @@
     <p class="sub">Use the same secret on both computers. One is side A, the other side B.</p>
 
     <label for="secret">Secret</label>
-    <input id="secret" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. maple-otter-sunset-42">
+    <div class="row"><input id="secret" type="text" autocomplete="off" spellcheck="false" placeholder="type it, or Generate one and copy it to the other computer"><button type="button" id="gen" class="small">Generate</button></div>
 
     <label>This computer is</label>
     <div class="sides">
@@ -55,33 +57,46 @@
   </div>
 </main>
 <script>
-const SUNSHINE = "tcp 47984\ntcp 47989\ntcp 47990\ntcp 48010\nudp 47998-48000\nudp 48002\nudp 48010";
+// Sunshine's stream ports. Its admin web UI (tcp 47990) is left out on purpose: pair on the host itself.
+const SUNSHINE = "tcp 47984\ntcp 47989\ntcp 48010\nudp 47998-48000\nudp 48002\nudp 48010";
+const TOKEN = new URLSearchParams(location.hash.slice(1)).get("t") || "";
+const api = (path, opts = {}) => fetch(path, { ...opts, headers: { ...(opts.headers || {}), "x-p2p-token": TOKEN } });
 const $ = (id) => document.getElementById(id);
 const lines = (id) => $(id).value.split("\n").map(s => s.trim()).filter(Boolean);
 
 async function load() {
-  const c = await (await fetch("/api/config")).json();
-  $("secret").value = c.secret || "";
+  const r = await api("/api/config");
+  if (!r.ok) { $("text").textContent = await r.text(); $("status").className = "bad"; return; }
+  const c = await r.json();
+  $("secret").value = "";
+  if (c.has_secret) $("secret").placeholder = "saved (hidden); leave empty to keep it";
   $("share").value = (c.share || []).join("\n");
   $("bring").value = (c.bring || []).join("\n");
-  const r = document.querySelector(`input[name=side][value=${c.side || "A"}]`);
-  if (r) r.checked = true;
+  const side = document.querySelector(`input[name=side][value=${c.side || "A"}]`);
+  if (side) side.checked = true;
 }
 
 document.querySelectorAll("[data-preset]").forEach(a =>
   a.onclick = () => { $(a.dataset.preset).value = SUNSHINE; });
 
+// 26 random base32 characters = 130 bits, in groups of 5 so it can be read out or retyped.
+$("gen").onclick = () => {
+  const abc = "abcdefghijkmnpqrstuvwxyz23456789"; // 32 symbols, no 0/o/1/l
+  const v = crypto.getRandomValues(new Uint8Array(26));
+  $("secret").value = Array.from(v, b => abc[b % 32]).join("").match(/.{1,5}/g).join("-");
+};
+
 $("save").onclick = async () => {
   const side = document.querySelector("input[name=side]:checked");
   const body = { secret: $("secret").value.trim(), side: side ? side.value : "", share: lines("share"), bring: lines("bring") };
   $("msg").textContent = "saving…";
-  const r = await fetch("/api/config", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const r = await api("/api/config", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   $("msg").textContent = await r.text();
 };
 
 async function poll() {
   try {
-    const s = await (await fetch("/api/status")).text();
+    const s = await (await api("/api/status")).text();
     $("text").textContent = s;
     $("status").className = s.startsWith("connected: direct") ? "ok"
       : s.startsWith("error") ? "bad" : s.startsWith("connected") ? "warn" : "";
